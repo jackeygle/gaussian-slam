@@ -39,16 +39,17 @@ Camera position error (ATE RMSE) in cm on TUM RGB-D. Lower is better. Mean of 3 
 | Sequence | SplaTAM | WildGS-SLAM † | Ours | Ours + loop closure |
 |---|---|---|---|---|
 <!-- walking -->
-| walking_xyz * | 28.56 [28.39, 28.82] | **1.22** (n=1) | **1.22** [1.20, 1.23] | 1.76 [1.75, 1.76] |
-| walking_static | 2.38 [2.35, 2.42] (n=2) | 0.45 (n=1) | **0.41** [0.41, 0.41] | 0.54 [0.54, 0.54] |
-| walking_halfsphere | 42.35 [40.47, 44.24] (n=2) | 1.43 (n=1) | **1.39** [1.38, 1.40] | 1.51 [1.51, 1.53] |
-| walking_rpy * | 14.65 [14.07, 15.65] | **2.96** (n=1) | 3.64 [3.59, 3.72] | 3.41 [3.33, 3.53] |
+| walking_xyz * | 28.56 [28.39, 28.82] | **1.22** [1.22, 1.22] (n=2) | **1.22** [1.20, 1.23] | 1.76 [1.75, 1.76] |
+| walking_static | 2.38 [2.35, 2.42] (n=2) | 0.45 [0.44, 0.45] (n=2) | **0.41** [0.41, 0.41] | 0.54 [0.54, 0.54] |
+| walking_halfsphere | 42.35 [40.47, 44.24] (n=2) | 1.43 [1.43, 1.43] (n=2) | **1.39** [1.38, 1.40] | 1.51 [1.51, 1.53] |
+| walking_rpy * | 14.65 [14.07, 15.65] | **3.06** [2.96, 3.15] (n=2) | 3.64 [3.59, 3.72] | 3.41 [3.33, 3.53] |
 
 \* Used while tuning our settings (also walking_xyz and walking_rpy). The loop-closure weights were chosen by looking at the error on all seven sequences, so that column is optimistic.
 † Uses colour only; we also use depth. Its scale cannot be known from colour alone, which is why this table fits the scale for everyone.
 Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) and 3.82 (rpy).
 
 - SplaTAM is not designed for moving people, so its numbers show how hard these videos are, not how it compares with dynamic methods. One run each of static and halfsphere ran out of memory on a 32 GB GPU, so those are means of 2.
+- WildGS-SLAM shows the mean of 2 runs (seeds 43 and 45). With seed 44 its mapping process crashed early on all four sequences, so those runs have no result.
 - All methods were run by us with the authors' code and TUM settings.
 
 **Search by words** (hand-drawn boxes, fixed before the first query)
