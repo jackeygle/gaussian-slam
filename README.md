@@ -2,7 +2,7 @@
 
 A moving RGB-D camera works out where it is and builds a 3D map of the room at the same time.
 People walking through the picture are left out of both, and the finished map can be searched with words.
-Nothing is trained on the scenes; the only networks are pretrained ones for finding people and naming objects.
+It runs in real time as a ROS 2 node. Nothing is trained on the scenes; the only networks are pretrained ones for finding people and naming objects.
 
 ![Camera, map with people kept, map with people removed](media/with_without_people.jpg)
 
@@ -10,7 +10,14 @@ Nothing is trained on the scenes; the only networks are pretrained ones for find
 
 **[Demo video (84 s)](media/demo.mp4)**
 
-## How it works
+There are two versions that share the same map:
+
+- **Real time** (`gslam/live.py`, `ros2_ws/`): about 25 ms per image on a V100, finds itself again after getting lost, saves and loads maps.
+- **Accurate** (`gslam/slam.py`): about 2 s per image, with loop closure after the run and search by words.
+
+This is a research prototype, tested on recordings played at their true speed. It has not been on a real robot.
+
+## How the accurate version works
 
 1. **Map.** The room is stored as many small coloured, semi-transparent balls (isotropic 3D Gaussians), drawn with `gsplat`.
 2. **Tracking.** For each frame, start from image-feature matching or constant velocity, whichever explains the image better. Then adjust the camera pose until the drawn map matches the real colour and depth.
@@ -22,7 +29,44 @@ Nothing is trained on the scenes; the only networks are pretrained ones for find
 
 The alternation of tracking, adding Gaussians and refining the map follows [SplaTAM](https://github.com/spla-tam/SplaTAM). Excluding moving things from Gaussian SLAM is also established work, for example [WildGS-SLAM](https://github.com/GradientSpaces/WildGS-SLAM). The SLAM code in `gslam/` is written for this project.
 
-## Results
+## The real-time version
+
+![RViz](media/rviz.jpg)
+
+*RViz while the recording plays: map, camera path and camera image, all over ROS 2 topics.*
+
+Tracking never waits for the slower work; four things run side by side:
+
+| Part | What it does | When |
+|---|---|---|
+| Tracking | Optical flow gives a first pose. The map is drawn once and the image aligned with it (Gauss-Newton in C++/CUDA). | every image |
+| Map | Adds Gaussians and refines the map | about every 10 images |
+| People | Mask R-CNN; its late masks are carried forward to the current image | newest image |
+| Places | ORB features of earlier views, to recognise where the camera is | when lost |
+
+**When it gets lost** the map is left alone and every image is looked up among the earlier views. A match only counts if the map confirms it.
+If nothing is recognised for about a second, it starts a separate map with its own origin and joins the two once a known place is seen twice with the same answer.
+
+Position error in cm at true recording speed, without fitting the scale. Mean of 6 runs (3 seeds, each run twice) [min, max]. Different from the tables below, images that arrive too fast are dropped, as with a real camera.
+
+| Sequence | Error | Images dropped | Time per image, mean (95th percentile) |
+|---|---|---|---|
+| fr1_desk * | 1.84 [1.80, 1.85] | 0.1% | 23 ms (35) |
+| fr1_desk2 | 4.41 [4.25, 4.55] | 0.8% | 27 ms (42) |
+| fr1_room | 6.47 [5.77, 7.06] | 2.1% | 27 ms (43) |
+| walking_static | 1.36 [0.93, 1.74] | 0% | 19 ms (26) |
+| walking_xyz * | 3.25 [2.84, 4.13] | 0.2% | 22 ms (35) |
+| walking_halfsphere | 7.52 [6.06, 8.79] | 0.7% | 25 ms (39) |
+| walking_rpy * | 11.62 [8.93, 15.05] | 3.6% | 28 ms (50) |
+
+\* Used while tuning.
+
+- **30% of the images lost at random:** the mean error rises by about 10% at most.
+- **Camera covered for 0.5, 1 and 2 s:** on fr1_desk the error afterwards is 1.3 cm, against 85 cm without place recognition. In fr1_room the camera comes back somewhere new, so a separate map is started; it was joined in 6 of 6 runs, with 9 to 11 cm error over the whole path. On walking_halfsphere the error afterwards varied from 6 to 22 cm.
+- **Over ROS 2** at true speed, one run each: 2.39 cm on walking_xyz and 5.41 cm on fr1_room, 34 and 47 ms from camera image to published pose.
+- **Continuing in a saved map:** fr1_desk2 in the map of fr1_desk gives 2.75 cm.
+
+## Results of the accurate version
 
 Camera position error (ATE RMSE) in cm on TUM RGB-D. Lower is better. Mean of 3 seeds, with [min, max].
 
@@ -64,7 +108,9 @@ Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) 
 
 ## What does not work yet
 
-- **Not real time.** About 2 seconds per frame on a V100.
+- **Real time costs accuracy.** With people walking, the real-time version is about 3 to 4 times less accurate than the slow one, and walking_rpy stays above 10 cm on average.
+- **No loop closure in real time yet.** A separate map drifts by itself: in fr1_room it is off by about 30 cm at its far end.
+- **Search by words** only works with maps of the accurate version.
 - **Loop closure does not always help.** It makes walking_xyz and walking_static worse, because the matches themselves are off by 1–3 cm. Choosing per run by which corrected map looks more like the camera images picked the more accurate path in only 6 of 21 runs, so that idea was dropped.
 - **fr1_room varies a lot between seeds.** One run stays above 10 cm even after loop closure.
 - **walking_rpy** is lost for 24 of 864 frames before it recovers. Those frames are counted in the error.
@@ -83,7 +129,17 @@ python scripts/run_slam.py data/tum/fr3_walking_xyz --out results/xyz --remove-p
 python scripts/show_3d.py results/xyz                                   # turntable video
 python scripts/build_semantics.py data/tum/fr3_walking_xyz results/xyz
 python scripts/query_map.py data/tum/fr3_walking_xyz results/xyz --text "keyboard"
-python -m pytest tests                                                  # two tests need fr1_desk
+python -m pytest tests                                                  # some tests need a GPU and fr1_desk
 ```
+
+Real time, without and with ROS 2 Jazzy (`ros_env.sh` runs a command in our ROS container; with ROS installed, leave it out):
+
+```bash
+python scripts/live_tum.py data/tum/fr3_walking_xyz --tag try
+cd ros2_ws && colcon build && source install/setup.bash && cd ..
+ros2 launch gaussian_slam_ros tum.launch.py recording:=$PWD/data/tum/fr3_walking_xyz rviz:=true
+```
+
+Add `save_map:=map.npz` or `load_map:=map.npz` to keep a map or continue in one. The node takes any registered colour and depth images, not only recordings.
 
 The tables come from `scripts/table.py` and `scripts/table_dynamic.py`. For SplaTAM, `scripts/splatam_tum.py` goes into its `configs/tum/` as `ours.py`.

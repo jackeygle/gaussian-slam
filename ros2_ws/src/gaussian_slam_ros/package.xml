@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>gaussian_slam_ros</name>
+  <version>0.1.0</version>
+  <description>Real-time RGB-D Gaussian splatting SLAM as a ROS 2 node, with a player for TUM recordings.</description>
+  <maintainer email="noreply@github.com">jackeygle</maintainer>
+  <license>none chosen yet</license>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>message_filters</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

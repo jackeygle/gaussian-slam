@@ -74,9 +74,10 @@ class GaussianSLAM:
         self.map, self.keyframes, self.poses = None, [], []  # poses: (quat, trans) world-to-camera
         self.rng = torch.Generator().manual_seed(seed)
 
-    def render(self, w2c, detach=False):
-        """RGB, depth (alpha-accumulated) and alpha images."""
-        g = {k: v.detach() for k, v in self.map.items()} if detach else self.map
+    def render(self, w2c, detach=False, scene=None):
+        """RGB, depth (alpha-accumulated) and alpha images. scene: draw these Gaussians instead of the current map."""
+        g = scene or self.map
+        g = {k: v.detach() for k, v in g.items()} if detach else g
         n = len(g["xyz"])
         quat = torch.zeros(n, 4, device="cuda"); quat[:, 0] = 1
         out, alpha, _ = rasterization(
