@@ -8,6 +8,7 @@ together; a robust loss lets the many consistent edges outvote bad ones.
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
+from .fast_track import _Tracker
 from .odometry import FeatureOdometry
 
 
@@ -55,6 +56,19 @@ def _edge(args):
     m[:3, 3] = (T[0][:3, 3] + back[:3, 3]) / 2
     m[:3, :3] = Rot.from_matrix(np.stack([T[0][:3, :3], back[:3, :3]])).mean().as_matrix()
     return a, b, m, min(n)
+
+
+def between(K, Pa, uva, Pb, uvb, ia, ib, ja, jb, min_inliers=40):
+    """4x4 taking points of camera a to camera b from matches ia-ib (solved with a's depth) and ja-jb (with b's).
+
+    P: points in their own camera; uv: their pixels. None unless both directions agree.
+    """
+    t = _Tracker(K, min_inliers=min_inliers)
+    if t.solve(Pa[ia], uvb[ib]) is None: return None
+    T = t.w2c
+    if t.solve(Pb[jb], uva[ja]) is None: return None
+    gap = T @ t.w2c
+    return T if np.linalg.norm(gap[:3, 3]) < .05 and np.trace(gap[:3, :3]) > 1 + 2 * np.cos(np.radians(2)) else None
 
 
 def tracking_edges(poses, edges, tight=.003, loose=.05):

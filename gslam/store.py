@@ -24,7 +24,7 @@ def load(path, slam):
     f = np.load(path); gpu = lambda x: torch.tensor(x, device="cuda"); shape = tuple(f["size"])
     if int(f["version"]) != VERSION: raise ValueError(f"map file version {f['version']}, expected {VERSION}")
     if shape != slam.valid.shape: raise ValueError(f"the map was made with {shape} images, this camera gives {slam.valid.shape}")
-    s = slam.back.s; s.H, s.W = shape; s.map = {k[4:]: gpu(f[k]) for k in f.files if k.startswith("map_")}; bits = lambda x: np.unpackbits(x, count=shape[0] * shape[1]).reshape(shape).astype(bool)
-    s.keyframes = [(gpu(unpng(f[f"rgb_{i}"]).astype(np.float32) / 255), gpu(unpng(f[f"depth_{i}"]).astype(np.float32) / 5000), gpu(f[f"pose_{i}"]), gpu(bits(f[f"use_{i}"])), gpu(f[f"gain_{i}"])) for i in range(int(f["keyframes"]))]
+    s = slam.back.s; s.H, s.W = shape; s.map = {k[4:]: gpu(f[k]) for k in f.files if k.startswith("map_")}; s.map["born"] = torch.full((len(s.map["xyz"]),), -1, device="cuda"); bits = lambda x: np.unpackbits(x, count=shape[0] * shape[1]).reshape(shape).astype(bool)
+    s.keyframes = [(gpu(unpng(f[f"rgb_{i}"]).astype(np.float32) / 255), gpu(unpng(f[f"depth_{i}"]).astype(np.float32) / 5000), gpu(f[f"pose_{i}"]), gpu(bits(f[f"use_{i}"])), gpu(f[f"gain_{i}"])) for i in range(int(f["keyframes"]))]; slam.here.frames = [-1] * len(s.keyframes)
     for i in range(int(f["places"])): slam.places.put(f[f"points_{i}"].astype(np.float64), f[f"bits_{i}"])
     slam.snapshot, slam.version, slam.lost = s.map, 1, True

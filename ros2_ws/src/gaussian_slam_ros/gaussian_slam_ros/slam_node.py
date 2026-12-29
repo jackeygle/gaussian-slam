@@ -3,7 +3,7 @@
 In:  color/image_raw, depth/image_raw (aligned to colour), color/camera_info
 Out: odom, path, map_points (centres of the Gaussians), diagnostics, and the transform map -> camera
      No pose is published while the camera is lost or in an area not yet connected to the main map; diagnostics then reports an error.
-Parameters load_map / save_map: file to continue from / to write at the end. Service save_map: write it now.
+Parameters load_map / save_map: file to continue from / to write at the end. Service save_map: write it now. close_loops: correct the past when a place is seen again.
 """
 import threading
 import time
@@ -37,10 +37,11 @@ class Slam(Node):
         self.iters, self.max_points, self.seed = get("map_iterations", 15), get("max_points", 60000), get("seed", 0)
         self.slam, self.K, self.lens, self.valid, self.shown, self.got, self.used, self.delay, self.lost, self.spent = None, None, None, None, 0, 0, 0, [], 0, []
         self.load_map, self.save_map, self.away, self.apart = get("load_map", ""), get("save_map", ""), False, False
-        self.find = None
+        self.find, self.quick, self.path_ids, self.corrected = None, None, [], 0
         if self.people:
-            from gslam.people import PeopleDetector
-            self.find = PeopleDetector()
+            from gslam.people import PeopleDetector, QuickPeople
+            self.find, self.quick = PeopleDetector(), QuickPeople()
+        self.loops = get("close_loops", False)
         self.warm_up()                                     # before listening, so the first images are not lost
         keep = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.odom, self.path_pub = self.create_publisher(Odometry, "odom", 10), self.create_publisher(Path, "path", keep)
@@ -55,7 +56,7 @@ class Slam(Node):
 
     def warm_up(self):
         t = time.perf_counter(); r = np.random.default_rng(0); im = cv2.resize(r.random((60, 80, 3), np.float32), (640, 480)); z = np.full((480, 640), 2., np.float32)
-        s = LiveSLAM(np.array([[525., 0, 320], [0, 525, 240], [0, 0, 1]], np.float32), np.ones(z.shape, bool), self.find); s.start(im, z)
+        s = LiveSLAM(np.array([[525., 0, 320], [0, 525, 240], [0, 0, 1]], np.float32), np.ones(z.shape, bool), self.find, quick_people=self.quick); s.start(im, z)
         for _ in range(25): s.track(im, z)
         s.close(); self.get_logger().info(f"warmed up in {time.perf_counter() - t:.0f} s")
 
@@ -83,7 +84,7 @@ class Slam(Node):
                 if self.lens is not None: rgb, z = cv2.remap(rgb, *self.lens, cv2.INTER_LINEAR), cv2.remap(z, *self.lens, cv2.INTER_NEAREST)
                 z[~self.valid] = 0; t1 = time.perf_counter()
                 if self.slam is None:
-                    s = LiveSLAM(self.K, self.valid, self.find, self.every, self.iters, seed=self.seed)
+                    s = LiveSLAM(self.K, self.valid, self.find, self.every, self.iters, seed=self.seed, quick_people=self.quick, close_loops=self.loops)
                     if self.load_map: load(self.load_map, s); self.get_logger().info(f"map loaded: {len(s.snapshot['xyz'])} Gaussians, {s.places.known[1]} places")
                     r = s.start(rgb, z, taken); self.slam = s
                 else: r = self.slam.track(rgb, z, taken)
@@ -100,8 +101,11 @@ class Slam(Node):
         t.transform.translation.x, t.transform.translation.y, t.transform.translation.z, t.transform.rotation = p.position.x, p.position.y, p.position.z, p.orientation
         self.tf.sendTransform(t); self.path.header = h
         if self.used % 5 == 0:
-            self.path.poses.append(PoseStamped(header=h, pose=p))
-            if self.used % 30 == 0: self.path_pub.publish(self.path)
+            self.path.poses.append(PoseStamped(header=h, pose=p)); s = self.slam; self.path_ids.append(len(s.poses) - 1 if s else 0); n = len(s.bends) + len(s.joins) if s else 0
+            if n != self.corrected:                        # the past was corrected as well
+                for x, k in zip(self.path.poses, self.path_ids): x.pose = to_pose(s.poses[k])
+                self.corrected = n; self.path_pub.publish(self.path)
+            elif self.used % 30 == 0: self.path_pub.publish(self.path)
 
     def show_map(self):
         """The newest map as coloured points, about once a second and only if someone looks."""

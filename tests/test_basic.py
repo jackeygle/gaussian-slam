@@ -136,7 +136,7 @@ def test_saved_map_is_continued(tmp_path):
     d = TUM(ROOT / "data/tum/fr1_desk"); s = _live(d, [0])
     for i in range(1, 60): s.track(*d[i])
     s.close(); save(tmp_path / "m.npz", s); b = LiveSLAM(d.K, d.valid); load(tmp_path / "m.npz", b)
-    assert all((b.snapshot[k] == v).all() for k, v in s.snapshot.items()) and len(b.places.points) == len(s.places.points)
+    assert all((b.snapshot[k] == v).all() for k, v in s.snapshot.items() if k != "born") and len(b.places.points) == len(s.places.points)
     b.start(*d[45]); time.sleep(1); r = [b.track(*d[i]) for i in (45, 45)][-1]; b.close(); G = np.linalg.inv(d.gt[0]) @ d.gt
     assert not r.lost and np.linalg.norm(r.pose[:3, 3] - G[45][:3, 3]) < .05
 
@@ -151,3 +151,24 @@ def test_joined_section_lands_on_the_main_map():
     a = s.back.s.map["xyz"].clone(); s._join(1, 0, X, 1.25); m = s.snapshot; s.close(); n = len(a); near = torch.cdist(m["xyz"][n::500], a).min(1).values
     assert len(m["xyz"]) > 1.5 * n and near.median() < .005 and abs(m["rgb"][n:].mean() / m["rgb"][:n].mean() - 1) < .05
     assert (torch.linalg.inv(s.back.s.keyframes[-1][2]) - torch.eye(4, device="cuda")).abs().max() < 1e-4
+
+
+def test_closed_loop_corrects_path_and_map():
+    """Keyframes placed with growing drift; the last one sees what the first one saw. Everything must move together."""
+    import threading
+    import torch
+    from gslam.live import LiveSLAM
+    from gslam.align import small_motion
+    d = TUM(ROOT / "data/tum/fr1_desk"); G = np.linalg.inv(d.gt[0]) @ d.gt; F = list(range(0, 100, 10)) + [1]            # the last image is taken next to the first
+    drift = [small_motion(np.array([.01, 0, 0, 0, .002, 0]) * k) for k in range(len(F))]; P = [X @ G[f] for X, f in zip(drift, F)]; when = [10 * k for k in range(len(F))]
+    s = LiveSLAM(d.K, d.valid, close_loops=True); sec = s.here
+    for k, f in enumerate(F): s._extend(sec, when[k], *d[f], None, P[k])
+    sec.snapshot = sec.back.s.map; s.poses = [P[min(i // 10, len(P) - 1)] for i in range(when[-1] + 1)]; s.sec_of = [0] * len(s.poses)
+    sec.loops.chain = [(i, j, T, .012) for i, j, T, _ in sec.loops.chain]            # this path is far worse than tracking normally is
+    found = [sec.loops.link(sec.places, w) for w in when]; frames, new = sec.loops.solve(sec.places); err = lambda X: np.linalg.norm(np.array(X)[:, :3, 3] - G[F][:, :3, 3], axis=1)
+    assert sum(found) and err(new)[-1] < .05 < .08 < err(P)[-1]
+    x0, born = sec.snapshot["xyz"].clone(), sec.snapshot["born"]; t = threading.Thread(target=s._bend, args=(torch.cuda.current_stream(), 0, frames, np.stack(P), new, (np.stack(P), 1, 0.)), daemon=True); t.start()
+    while s.swap is None and t.is_alive(): time.sleep(.01)
+    s._follow_bend(); t.join(5); assert not t.is_alive() and np.allclose(s.poses[-1], new[-1]) and np.allclose(sec.places.poses[-1], new[-1])
+    m = born == when[-1]; X = torch.tensor(new[-1] @ np.linalg.inv(P[-1]), dtype=torch.float32, device="cuda"); assert m.any() and torch.allclose(s.snapshot["xyz"][m], x0[m] @ X[:3, :3].T + X[:3, 3], atol=1e-4)
+    assert np.allclose(np.linalg.inv(sec.back.s.keyframes[-1][2].cpu().numpy()), new[-1], atol=1e-4)

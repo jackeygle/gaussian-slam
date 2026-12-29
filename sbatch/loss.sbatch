@@ -13,7 +13,7 @@ S=(fr3_walking_rpy fr1_desk fr3_walking_xyz fr3_walking_static fr3_walking_halfs
 q=data/tum/${S[$SLURM_ARRAY_TASK_ID]}; B=${BLACK:-150:15,280:30,400:60}
 WHAT=${WHAT:-normal dark drop}
 for s in ${SEEDS:-0 1 2}; do
-  [[ $WHAT == *normal* ]] && python -u scripts/live_tum.py $q --seed $s --tag n10 $([ $s = 0 ] && echo --save)
-  [[ $WHAT == *dark* ]] && python -u scripts/live_tum.py $q --seed $s --tag dark10 --blackout $B
-  [[ $WHAT == *drop* ]] && python -u scripts/live_tum.py $q --seed $s --tag drop10 --drop .3
+  [[ $WHAT == *normal* ]] && python -u scripts/live_tum.py $q --seed $s --tag ${TAG:-n11} $ARGS $([ $s = 0 ] && echo --save)
+  [[ $WHAT == *dark* ]] && python -u scripts/live_tum.py $q --seed $s --tag dark${TAG:-n11} $ARGS --blackout $B
+  [[ $WHAT == *drop* ]] && python -u scripts/live_tum.py $q --seed $s --tag drop${TAG:-n11} $ARGS --drop .3
 done; true

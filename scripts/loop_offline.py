@@ -6,7 +6,7 @@ import cv2, numpy as np
 from gslam.data import TUM
 from gslam.metrics import ate_rmse
 from gslam.posegraph import match_edges, optimise, spread
-cv2.setNumThreads(1); V = {f"track {t*1000:g} mm loop {o*1000:g}": (t, o) for t in (.003, .006, .012) for o in (.01, .02)}
+cv2.setNumThreads(1); V = {f"track {t*1000:g} mm loop {o*1000:g}": (t, o) for t in (.002, .004, .008, .012) for o in (.02, .04)}
 
 
 def chain(poses, frames, E, tight):

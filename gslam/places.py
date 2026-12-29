@@ -18,24 +18,24 @@ class Places:
         self.K, self.per, self.z_max = np.asarray(K, float), per, z_max
         self.adder, self.finder = (cv2.ORB_create(per, fastThreshold=fast) for _ in range(2))     # used by different threads
         self.known = torch.zeros(64, per, 256, dtype=torch.float16, device="cuda"), 0           # descriptors, number of places
-        self.points, self.bits, self.when, self.lock = [], [], [], threading.Lock()                           # lock: one writer at a time
+        self.points, self.bits, self.when, self.poses, self.lock = [], [], [], [], threading.Lock()          # poses: camera-to-world of each view; lock: one writer at a time
 
     def add(self, gray, depth, use, pose, when=0):
-        """Remember a view. pose: camera-to-world; when: frame number."""
-        with self.lock: self._add(gray, depth, use, pose, when)
+        """Remember a view. pose: camera-to-world; when: frame number. Returns the number of the place."""
+        with self.lock: return self._add(gray, depth, use, pose, when)
 
     def _add(self, gray, depth, use, pose, when):
         kp, des = self.adder.detectAndCompute(gray, (use & (depth > .1) & (depth < self.z_max)).astype(np.uint8) * 255)
         t = _Tracker(self.K, z_max=self.z_max); t.w2c = np.linalg.inv(pose)
         P, ok = t.lift(np.array([k.pt for k in kp]).reshape(-1, 2), depth) if kp else (np.zeros((0, 3)), np.zeros(0, bool))
-        self.put(P[ok][:self.per], des[ok][:self.per] if kp else np.zeros((0, 32), np.uint8), when)
+        self.put(P[ok][:self.per], des[ok][:self.per] if kp else np.zeros((0, 32), np.uint8), when, pose); return len(self.points) - 1
 
-    def put(self, P, des, when=-10**9):
+    def put(self, P, des, when=-10**9, pose=np.eye(4)):
         D, n = self.known
         if n == len(D): D = torch.cat([D, torch.zeros_like(D)])
         row = torch.zeros(self.per, 256); row[:len(des)] = signs(des); D[n] = row.to(D)
         torch.cuda.current_stream().synchronize()                       # finished before another thread may read it
-        self.points.append(P); self.bits.append(des); self.when.append(when); self.known = D, n + 1
+        self.points.append(P); self.bits.append(des); self.when.append(when); self.poses.append(np.array(pose, float)); self.known = D, n + 1
 
     @torch.no_grad()
     def find(self, gray, use, tries=4, min_inliers=20, before=None):

@@ -41,29 +41,38 @@ Tracking never waits for the slower work; four things run side by side:
 |---|---|---|
 | Tracking | Optical flow gives a first pose. The map is drawn once and the image aligned with it (Gauss-Newton in C++/CUDA). | every image |
 | Map | Adds Gaussians and refines the map | about every 10 images |
-| People | Mask R-CNN; its late masks are carried forward to the current image | newest image |
+| People | A small network (LR-ASPP, 11 ms) gives the tracker a mask of the same image, computed while the optical flow runs. Mask R-CNN gives the map a more accurate one. | every image / map images |
 | Places | ORB features of earlier views, to recognise where the camera is | when lost |
 
 **When it gets lost** the map is left alone and every image is looked up among the earlier views. A match only counts if the map confirms it.
 If nothing is recognised for about a second, it starts a separate map with its own origin and joins the two once a known place is seen twice with the same answer.
 
-Position error in cm at true recording speed, without fitting the scale. Mean of 6 runs (3 seeds, each run twice) [min, max]. Different from the tables below, images that arrive too fast are dropped, as with a real camera.
+Position error in cm at true recording speed, without fitting the scale. Mean of 6 seeds [min, max]. Different from the tables below, images that arrive too fast are dropped, as with a real camera.
 
 | Sequence | Error | Images dropped | Time per image, mean (95th percentile) |
 |---|---|---|---|
-| fr1_desk * | 1.84 [1.80, 1.85] | 0.1% | 23 ms (35) |
-| fr1_desk2 | 4.41 [4.25, 4.55] | 0.8% | 27 ms (42) |
-| fr1_room | 6.47 [5.77, 7.06] | 2.1% | 27 ms (43) |
-| walking_static | 1.36 [0.93, 1.74] | 0% | 19 ms (26) |
-| walking_xyz * | 3.25 [2.84, 4.13] | 0.2% | 22 ms (35) |
-| walking_halfsphere | 7.52 [6.06, 8.79] | 0.7% | 25 ms (39) |
-| walking_rpy * | 11.62 [8.93, 15.05] | 3.6% | 28 ms (50) |
+| fr1_desk * | 1.84 [1.82, 1.86] | 0.0% | 23 ms (36) |
+| fr1_desk2 | 4.18 [4.01, 4.30] | 0.6% | 26 ms (41) |
+| fr1_room | 6.54 [6.29, 6.75] | 2.4% | 26 ms (44) |
+| walking_static | 0.77 [0.76, 0.79] | 0.0% | 17 ms (26) |
+| walking_xyz * | 2.95 [2.69, 3.13] | 0.0% | 19 ms (28) |
+| walking_halfsphere | 5.47 [5.30, 5.67] | 0.0% | 22 ms (31) |
+| walking_rpy * | 5.52 [4.97, 6.06] | 0.5% | 24 ms (39) |
 
-\* Used while tuning.
+\* Used while tuning. How to mask people was chosen on the four walking sequences.
 
-- **30% of the images lost at random:** the mean error rises by about 10% at most.
-- **Camera covered for 0.5, 1 and 2 s:** on fr1_desk the error afterwards is 1.3 cm, against 85 cm without place recognition. In fr1_room the camera comes back somewhere new, so a separate map is started; it was joined in 6 of 6 runs, with 9 to 11 cm error over the whole path. On walking_halfsphere the error afterwards varied from 6 to 22 cm.
-- **Over ROS 2** at true speed, one run each: 2.39 cm on walking_xyz and 5.41 cm on fr1_room, 34 and 47 ms from camera image to published pose.
+**Masks must be on time.** Mask R-CNN alone is accurate, but its masks reach the tracker about 7 images late, even when moved along with the camera. Whoever walks past close to the camera then drags it along:
+
+| Error in cm | Late, accurate masks | Rough masks in time |
+|---|---|---|
+| walking_static | 1.36 | **0.77** |
+| walking_xyz | 3.25 | **2.95** |
+| walking_halfsphere | 7.52 | **5.47** |
+| walking_rpy | 11.62 | **5.52** |
+
+- **30% of the images lost at random:** walking_rpy goes from 5.5 to 6.9 cm; on the other six the mean error rises by about 10% at most.
+- **Camera covered for 0.5, 1 and 2 s:** on fr1_desk the error afterwards is 1.3 cm, against 85 cm without place recognition. In fr1_room the camera comes back somewhere new, so a separate map is started; it was joined in 6 of 6 runs, with 9 to 11 cm error over the whole path. On walking_halfsphere and walking_rpy the error afterwards is 9 to 11 cm.
+- **Over ROS 2** at true speed, one run each: walking_xyz 2.42 cm, walking_halfsphere 5.40 cm, walking_rpy 6.23 cm, fr1_room 6.21 cm, with 36 to 50 ms from camera image to published pose. Up to 10% of the poses are missing there.
 - **Continuing in a saved map:** fr1_desk2 in the map of fr1_desk gives 2.75 cm.
 
 ## Results of the accurate version
@@ -108,8 +117,8 @@ Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) 
 
 ## What does not work yet
 
-- **Real time costs accuracy.** With people walking, the real-time version is about 3 to 4 times less accurate than the slow one, and walking_rpy stays above 10 cm on average.
-- **No loop closure in real time yet.** A separate map drifts by itself: in fr1_room it is off by about 30 cm at its far end.
+- **Real time costs accuracy.** With people walking, the error of the real-time version is about 1.5 to 3 times that of the slow one.
+- **Loop closure in real time is off by default** (`--loops`, ROS parameter `close_loops`). It corrects path and map while running without slowing the tracker, but in these single rooms the matches are hardly better than the tracking: after the covered camera it improves fr1_room from 10.2 to 9.6 cm and makes the walking sequences up to 0.7 cm worse. Large scenes have not been tried yet.
 - **Search by words** only works with maps of the accurate version.
 - **Loop closure does not always help.** It makes walking_xyz and walking_static worse, because the matches themselves are off by 1–3 cm. Choosing per run by which corrected map looks more like the camera images picked the more accurate path in only 6 of 21 runs, so that idea was dropped.
 - **fr1_room varies a lot between seeds.** One run stays above 10 cm even after loop closure.

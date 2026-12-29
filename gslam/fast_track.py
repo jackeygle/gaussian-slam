@@ -70,11 +70,13 @@ class KLT(_Tracker):
         self.ids, self.next_id, self.frame, self.history = np.zeros(0, int), 0, -1, {}   # where each point was lately
 
     def step(self, gray, depth, use):
+        """use: usable pixels, or a function that gives them; it is asked only once the points have been followed."""
         found = "pose"; self.frame += 1
         if self.prev is not None:
             n = len(self.uv); a = np.r_[self.uv, self.far].astype(np.float32).reshape(-1, 1, 2); lk = dict(winSize=(21, 21), maxLevel=3)
             if len(a):
                 b, s, _ = cv2.calcOpticalFlowPyrLK(self.prev, gray, a, None, **lk)
+                if callable(use): use = use()
                 if self.quick_back: c, t, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev, b, a.copy(), winSize=(21, 21), maxLevel=1, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
                 else: c, t, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev, b, None, **lk)
                 good = (s[:, 0] > 0) & (t[:, 0] > 0) & (np.abs(a - c).max((1, 2)) < 1)
@@ -89,6 +91,7 @@ class KLT(_Tracker):
                     T = np.eye(4); T[:3, :3] = R; self.w2c = T @ self.w2c; found = "turn"
             if found == "pose":
                 self.uv, self.P, self.ids = self.uv[inl], self.P[inl], self.ids[inl]
+        if callable(use): use = use()
         if self.prev is None or found != "pose" or len(self.uv) < self.refill_below * self.start:
             self.refill(gray, depth, use)
         self.prev = gray; self.history[self.frame] = self.ids, self.uv; self.history.pop(self.frame - 15, None)

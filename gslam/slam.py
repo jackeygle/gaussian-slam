@@ -72,7 +72,7 @@ class GaussianSLAM:
         self.gains = []       # per-frame colour gain: camera = gain * map
         self.init_used = []   # which initial guess won, per frame
         self.map, self.keyframes, self.poses = None, [], []  # poses: (quat, trans) world-to-camera
-        self.rng = torch.Generator().manual_seed(seed)
+        self.rng, self.now = torch.Generator().manual_seed(seed), 0     # now: frame number given to new Gaussians
 
     def render(self, w2c, detach=False, scene=None):
         """RGB, depth (alpha-accumulated) and alpha images. scene: draw these Gaussians instead of the current map."""
@@ -92,7 +92,8 @@ class GaussianSLAM:
         cam = torch.stack([(u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z], 1)
         world = (cam - w2c[:3, 3]) @ w2c[:3, :3]  # R^T (x - t)
         return dict(xyz=world, rgb=rgb[v, u], opacity=torch.zeros_like(z),
-                    scale=(z / (0.5 * (K[0, 0] + K[1, 1]))).log()[:, None])
+                    scale=(z / (0.5 * (K[0, 0] + K[1, 1]))).log()[:, None],
+                    born=torch.full((len(z),), self.now, device="cuda"))
 
     def predict(self):
         """Constant-velocity guess from the previous two poses."""
@@ -210,8 +211,8 @@ class GaussianSLAM:
         return [self.keyframes[i] for i in pick] + [self.keyframes[-1]]
 
     def optimise_map(self, views, iters):
-        self.map = {k: v.detach().requires_grad_() for k, v in self.map.items()}
-        opt = torch.optim.Adam([dict(params=[self.map[k]], lr=LR[k]) for k in self.map], eps=1e-15)
+        self.map = {k: v.detach().requires_grad_(k in LR) for k, v in self.map.items()}
+        opt = torch.optim.Adam([dict(params=[self.map[k]], lr=LR[k]) for k in LR], eps=1e-15)
         for _ in range(iters):
             rgb, depth, w2c, use, gain = views[torch.randint(len(views), (1,), generator=self.rng).item()]
             im, d, _ = self.render(w2c)
@@ -240,7 +241,7 @@ class GaussianSLAM:
         if ignore is not None:
             use = use & ~torch.as_tensor(ignore, device="cuda")
             depth = torch.where(use, depth, 0.)
-        i = len(self.poses)
+        i = self.now = len(self.poses)
         if i == 0:
             self.H, self.W = depth.shape
             pose = (torch.tensor([1., 0, 0, 0], device="cuda"), torch.zeros(3, device="cuda"))

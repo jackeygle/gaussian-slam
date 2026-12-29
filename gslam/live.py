@@ -3,6 +3,7 @@
   track()          called for every image; returns a pose, never waits for the other two
   places thread    recognises places: every image while lost, otherwise now and then to notice drift
   people thread    masks for the newest image; an image chosen for the map goes first
+  loops thread     matches new keyframes with older ones of the same place and corrects the whole map and path
   map thread       extends and optimises the map with that image, then hands out a new snapshot
 
 When neither the flow nor the map explains an image, the camera is lost: the map is left alone and
@@ -17,7 +18,7 @@ The tracker only ever reads finished snapshots of the map, so no lock is held du
 import sys
 import threading
 import time
-from collections import namedtuple
+from collections import deque, namedtuple
 
 import cv2
 import numpy as np
@@ -26,7 +27,9 @@ import torch.nn.functional as F
 
 from .align import Model, align
 from .fast_track import KLT, carry_mask
+from .loops import APART, SLIP, TRACK, Loops, Solver
 from .places import Places
+from .posegraph import spread
 from .realtime import MapSide
 
 Tracked = namedtuple("Tracked", "pose flow share aligned lost section")     # camera-to-world; how well it went
@@ -48,8 +51,9 @@ def in_front(z, alpha, depth):
 
 class Section:
     """A map with its own origin. joined: (number of the section it went into, 4x4 from here to there)."""
-    def __init__(self, back, places):
-        self.back, self.places, self.snapshot, self.version, self.joined = back, places, None, 0, None
+    def __init__(self, back, places, loops):
+        self.back, self.places, self.loops, self.snapshot, self.version, self.joined = back, places, loops, None, 0, None
+        self.frames = []                                   # frame number of each keyframe of the map; -1: from a loaded map
 
 
 class LiveSLAM:
@@ -58,13 +62,16 @@ class LiveSLAM:
     places, back = property(lambda s: s.sections[0].places), property(lambda s: s.sections[0].back)
     here = property(lambda s: s.sections[s.sec])
 
-    def __init__(self, K, valid, find_people=None, every=10, map_iters=15, n_eff=1000, seed=0, relocalise=True, recheck=False, new_after=30):
+    def __init__(self, K, valid, find_people=None, every=10, map_iters=15, n_eff=1000, seed=0, relocalise=True, recheck=False, new_after=30, close_loops=False, quick_people=None, carry=None):
         """find_people: function image -> boolean mask, or None for scenes without people.
+        quick_people: a people.QuickPeople that gives a rougher mask for every image in time; find_people then only serves the map.
+        close_loops: correct path and map when a place is seen again; in a single room it costs about as much accuracy as it gains.
+        carry: also use the last mask of find_people, moved to the current view; by default only without quick_people, together they are worse.
         new_after: images seen without recognising anything before a new section is started; 0: never."""
         torch.manual_seed(seed); cv2.setRNGSeed(seed)
-        self.K, self.valid, self.find_people, self.every, self.n_eff = np.asarray(K, float), valid, find_people, every, n_eff
+        self.K, self.valid, self.find_people, self.every, self.n_eff, self.quick, self.carry = np.asarray(K, float), valid, find_people, every, n_eff, quick_people, quick_people is None if carry is None else carry
         self.K_gpu = torch.tensor(np.asarray(K, np.float32), device="cuda")
-        self.front = KLT(K, on_depth=True, quick_back=True); self.make = lambda: Section(MapSide(K, valid, 0, map_iters, seed), Places(K))
+        self.front = KLT(K, on_depth=True, quick_back=True); self.make = lambda: Section(MapSide(K, valid, 0, map_iters, seed), Places(K), Loops(K))
         self.sections, self.sec, self.sec_of, self.blind, self.wanted, self.new_after = {0: self.make()}, 0, [], 0, None, new_after     # sec_of: section of every pose
         self.offer_join, self.join, self.joins, self.sightings = None, None, [], []               # joins: (frame, from, into); sightings: (frame, from, seen, share, cm)
         self.recheck, self.query, self.seen, self.fixed, self.look_ms = recheck and relocalise, None, None, [], []     # fixed: (frame, metres) drift corrections
@@ -73,11 +80,12 @@ class LiveSLAM:
         self.mask, self.mask_frame, self.forgotten = None, -1, -1
         self.last_key, self.busy, self.error = 0, False, None
         self.map_ms, self.people_ms, self.mask_lag, self.parts = [], [], [], []   # parts: ms per tracking step
-        self.wake, self.stop = threading.Condition(), False
+        self.wake, self.stop, self.slip = threading.Condition(), False, -1              # slip: last image without flow or rejected by the map
+        self.close_loops, self.unlinked, self.bend, self.bending, self.swap, self.bends, self.loop_ms = close_loops and relocalise, deque(), None, False, None, [], []   # bends: (frame, links, largest shift in cm)
         self.newest, self.key, self.job, self.todo = None, None, None, None  # todo: sections to join; images waiting for: people, people first, map
-        self.streams = {k: torch.cuda.Stream(priority=p) for k, p in (("track", -1), ("people", 0), ("map", 0), ("places", 0))}
+        self.streams = {k: torch.cuda.Stream(priority=p) for k, p in (("track", -1), ("people", 0), ("map", 0), ("places", 0), ("loops", 0))}
         sys.setswitchinterval(5e-4)                        # let the tracker take the interpreter back quickly
-        self.threads = [threading.Thread(target=self._guard, args=(f,), daemon=True) for f in [self._map_loop] + [self._people_loop] * (find_people is not None) + [self._places_loop] * relocalise]
+        self.threads = [threading.Thread(target=self._guard, args=(f,), daemon=True) for f in [self._map_loop] + [self._people_loop] * (find_people is not None) + [self._places_loop] * relocalise + [self._loops_loop] * self.close_loops]
 
     # -- tracking ------------------------------------------------------------------------------
     def start(self, rgb, depth, time_s=None):
@@ -88,9 +96,9 @@ class LiveSLAM:
             return self.track(rgb, depth, time_s)
         self.time = time_s
         mask = self.find_people(rgb) if self.find_people else None
-        self.back.process(rgb, depth, mask, np.eye(4)); torch.cuda.synchronize(); self.snapshot = self.back.s.map; self.version = 1
+        self._extend(self.here, 0, rgb, depth, mask, np.eye(4)); torch.cuda.synchronize(); self.snapshot = self.back.s.map; self.version = 1
         use = self.valid if mask is None else self.valid & ~mask
-        self.places.add(self._gray(rgb), depth, use, np.eye(4)); self.front.step(self._gray(rgb), depth, use); self.last_flow = np.linalg.inv(self.front.w2c)
+        self.front.step(self._gray(rgb), depth, use); self.last_flow = np.linalg.inv(self.front.w2c)
         self.poses.append(np.eye(4)); self.sec_of.append(0); self.recent[0] = depth
         if mask is not None: self.mask, self.mask_frame, self.forgotten = mask, 0, 0
         for t in self.threads: t.start()
@@ -100,17 +108,22 @@ class LiveSLAM:
     def _gray(rgb):
         return cv2.cvtColor((rgb * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
 
-    def _usable(self, i, depth):
-        """Pixels that should belong to the still scene, from the newest mask and the last look at the map."""
-        use = self.valid
+    def _late_mask(self, i):
+        """The newest mask of find_people and its frame; points that were on a person then are dropped."""
         with self.wake: mask, k = self.mask, self.mask_frame
-        if self.lost or k < self.since: return use         # masks from an unknown place cannot be moved here
-        if mask is not None and k >= self.since:
-            self.mask_lag.append(i - k)
-            if k != self.forgotten: self.front.forget(k, mask); self.forgotten = k
+        if mask is None or self.lost or k < self.since: return None, k     # masks from an unknown place cannot be moved here
+        self.mask_lag.append(i - k)
+        if k != self.forgotten: self.front.forget(k, mask); self.forgotten = k
+        return mask, k
+
+    def _usable(self, i, late, now=None):
+        """Pixels that should belong to the still scene, from the newest mask and the last look at the map."""
+        use = self.valid if now is None else self.valid & ~now.result()
+        mask, k = late
+        if mask is not None and self.carry:
             if k in self.recent:
-                now = self.poses[-1] @ (np.linalg.inv(self.poses[-2]) @ self.poses[-1]) if i > 1 else self.poses[-1]
-                mask = carry_mask(mask, self.recent[k], self.K, np.linalg.inv(now) @ self.poses[k])
+                here = self.poses[-1] @ (np.linalg.inv(self.poses[-2]) @ self.poses[-1]) if i > 1 else self.poses[-1]
+                mask = carry_mask(mask, self.recent[k], self.K, np.linalg.inv(here) @ self.poses[k])
             use = use & ~mask
             if self.moving is not None: use = use & ~self.moving
         return use
@@ -120,7 +133,9 @@ class LiveSLAM:
         """rgb: HxWx3 float32 in [0, 1]; depth: metres, 0 where unknown; time_s: when the image was taken, if known."""
         if self.error: raise RuntimeError("a background thread stopped") from self.error
         clock = [time.perf_counter()]; lap = lambda: clock.append(time.perf_counter())
-        i = len(self.poses); self._follow_joins(); use = self._usable(i, depth); lap(); gray = self._gray(rgb); flow = self.front.step(gray, depth, use); lap()
+        i = len(self.poses); self._follow_joins(); self._follow_bend(); now = self.quick.start(rgb) if self.quick else None; gray, got, late = self._gray(rgb), [], self._late_mask(i)
+        def use(): got.append(self._usable(i, late, now)); return got[0]
+        lap(); flow = self.front.step(gray, depth, use); use = got[0]; lap()
         O = np.linalg.inv(self.front.w2c); step = np.linalg.inv(self.last_flow) @ O; self.last_flow = O
         gap = 1. if None in (time_s, self.time) else min(max(30 * (time_s - self.time), 1.), 4.); self.time = time_s   # images lost on the way allow more motion
         if not possible(step, .10 * gap, 10 * gap): step, flow = np.eye(4), ""      # a handful of bad points can give any motion
@@ -131,7 +146,7 @@ class LiveSLAM:
             if self.lost and self.wanted is not None: pose, fine = guess, False      # a new section is being made: only the flow links us to it
             if not self.lost and self.relocalise and not fine and not flow:
                 self.lost = True
-                if self.last: self.here.places.add(*self.last[:3], self.poses[self.last[3]], i)      # the last good view is the likeliest to be seen again
+                if self.last: self.here.places.add(*self.last[:3], self.poses[self.last[3]], self.last[3])      # the last good view is the likeliest to be seen again
             hint, self.seen = self.seen, None
             if hint and hint[0] >= self.since:                 # a place was recognised a few images ago: carry it on to now
                 k, there, matches, sec = hint; there = there @ np.linalg.inv(self.poses[k]) @ (pose if fine else guess); off = np.linalg.norm(there[:3, 3] - pose[:3, 3])
@@ -160,6 +175,7 @@ class LiveSLAM:
                 where = [self.sec] + others if self.lost else others or [self.sec]
                 with self.wake: self.query = i, gray, use, None if self.lost or others else i - 100, where; self.wake.notify_all()
             self.moving = in_front(*view[1:], d) if self.find_people and view and not self.lost else None
+            if not (fine and flow): self.slip = i
         lap()
         if len(clock) == 7: self.parts.append(1000 * np.diff(clock))
         self.lost_frames += self.lost
@@ -178,12 +194,22 @@ class LiveSLAM:
 
     def _follow_joins(self):
         """Move the path of a section that has just been joined, and go on in the section it went into."""
-        for k, x in list(self.sections.items()):
-            if x.joined and k in self.sec_of:
-                for j, n in enumerate(self.sec_of):
-                    if n == k: self.poses[j], self.sec_of[j] = self._resolve(self.poses[j], k)
+        with self.wake:
+            for k, x in list(self.sections.items()):
+                if x.joined and k in self.sec_of:
+                    for j, n in enumerate(self.sec_of):
+                        if n == k: self.poses[j], self.sec_of[j] = self._resolve(self.poses[j], k)
         if self.join and self.sections[self.join[0]].joined: self.joins.append((len(self.poses), *self.join[:2])); self.join = None
         _, self.sec = self._resolve(np.eye(4), self.sec)
+
+    def _follow_bend(self):
+        """A loop was closed: take the corrected map and correct the path with it, both before the next image."""
+        if self.swap is None: return
+        k, frames, new, snapshot, shift = self.swap; mine = np.array(self.sec_of) == k; P = np.stack(self.poses); P[frames] = shift[0]; P = spread(P, frames, new)
+        with self.wake:
+            for j in np.nonzero(mine)[0]: self.poses[j] = P[j]
+            self.sections[k].snapshot = snapshot; self.sections[k].version += 1; self.bends.append((len(self.poses), *shift[1:]))
+            self.seen = self.offer_join = self.swap = None; self.wake.notify_all()
 
     def _propose(self, i, sec, new, pose, view, rgb, depth):
         """Another section was recognised from here. Two sightings must agree before the maps are joined."""
@@ -191,7 +217,7 @@ class LiveSLAM:
         old, self.offer_join = self.offer_join, (self.sec, sec, X)
         gap = np.linalg.inv(new[0]) @ old[2] @ pose if old and old[:2] == (self.sec, sec) else None
         self.sightings.append((i, self.sec, sec, round(new[1], 2), None if gap is None else round(100 * float(np.linalg.norm(gap[:3, 3])), 1)))
-        if self.join is None and gap is not None and possible(gap, .20, 8):        # both sections drift, so not too strict
+        if self.join is None and not self.bending and gap is not None and possible(gap, .20, 8):        # both sections drift, so not too strict
             a, b, colour = self.sec, sec, gain(view) / gain(new[3])               # map colour there = colour * map colour here
             if a < b: a, b, X, colour = b, a, np.linalg.inv(X), 1 / colour        # the younger section goes into the older one
             with self.wake: self.join = self.todo = a, b, X, colour; self.wake.notify_all()
@@ -217,7 +243,7 @@ class LiveSLAM:
                 if self.find_people: self.key = (i, rgb, depth, pose, sec)
                 else: self.job = (i, rgb, depth, None, pose, sec)
                 self.wake.notify_all(); return True
-            if self.find_people: self.newest = (i, rgb); self.wake.notify_all()
+            if self.find_people and not self.quick: self.newest = (i, rgb); self.wake.notify_all()
             return False
 
     # -- background ----------------------------------------------------------------------------
@@ -261,30 +287,84 @@ class LiveSLAM:
         stream = self.streams["map"]
         with torch.cuda.stream(stream):
             while True:
-                kind, x = self._take("todo", "job")
+                kind, x = self._take("todo", "bend", "job")
                 if kind is None: return
                 t = time.perf_counter()
                 if kind == "todo": self._join(*x); stream.synchronize(); self.sections[x[1]].version += 1; self.sections[x[0]].joined = x[1], x[2]; continue
+                if kind == "bend":
+                    self._bend(stream, *x)
+                    with self.wake: self.busy = self.bending = False; self.wake.notify_all()
+                    continue
                 i, rgb, depth, mask, pose, k = x
-                if k in self.sections: pose, k = self._resolve(pose, k); sec = self.sections[k]
+                with self.wake:                            # the pose may have been corrected since
+                    if k in self.sections: pose, k = self._resolve(self.poses[i], self.sec_of[i])
+                if k in self.sections: sec = self.sections[k]
                 else: sec = self.make(); sec.snapshot = {}
                 if self._extend(sec, i, rgb, depth, mask, pose):
                     stream.synchronize(); sec.snapshot = sec.back.s.map; sec.version += 1; self.sections[k] = sec; self.map_ms.append(1000 * (time.perf_counter() - t))
-                with self.wake: self.busy = False
+                with self.wake: self.busy = False; self.wake.notify_all()
 
     def _extend(self, sec, i, rgb, depth, mask, pose):
         if ((depth > 0) if mask is None else (depth > 0) & ~mask).sum() < 2000: return False          # covered or far too close: nothing to learn
-        sec.back.process(rgb, depth, mask, pose)
-        if self.relocalise: sec.places.add(self._gray(rgb), depth, self.valid if mask is None else self.valid & ~mask, pose, i)
+        sec.back.s.now = i; sec.back.process(rgb, depth, mask, pose); sec.frames.append(i)
+        if self.relocalise:
+            n = sec.places.add(self._gray(rgb), depth, self.valid if mask is None else self.valid & ~mask, pose, i)
+            if self.close_loops:
+                last = max(sec.loops.nodes, default=i); sec.loops.add(sec.places, i, n, APART if self.since > last else SLIP if self.slip > last else TRACK)
+                with self.wake: self.unlinked.append((sec, i)); self.wake.notify_all()
         return True
+
+    def _loops_loop(self):
+        solver = Solver()
+        try: self._close_loops(solver)
+        finally: solver.close()
+
+    def _close_loops(self, solver):
+        with torch.cuda.stream(self.streams["loops"]):
+            fresh, last = 0, 0.
+            while True:
+                with self.wake:
+                    while not self.stop and not self.unlinked: self.wake.wait()
+                    if self.stop: return
+                    sec, when = self.unlinked.popleft()
+                while sec.joined: sec = self.sections[sec.joined[0]]
+                k = next((k for k, x in list(self.sections.items()) if x is sec), None)
+                if k is None or -1 in sec.frames[:1] or when not in sec.loops.nodes: continue       # loaded maps are left as they are
+                t = time.perf_counter(); fresh += sec.loops.link(sec.places, when, solver)
+                if fresh and not self.unlinked and time.perf_counter() - last > 1.:
+                    last = time.perf_counter()
+                    frames, new = sec.loops.solve(sec.places, solver); fresh = 0; old = np.stack([sec.places.poses[sec.loops.nodes[w]] for w in frames]); shift = 100 * float(np.linalg.norm(new[:, :3, 3] - old[:, :3, 3], axis=1).max())
+                    self.loop_ms.append(1000 * (time.perf_counter() - t))
+                    if shift < 1: continue                 # not worth moving the map for
+                    with self.wake:
+                        while not self.stop and (self.busy or self.join): self.wake.wait(.05)
+                        if self.stop: return
+                        if sec.joined: continue
+                        self.busy = self.bending = True; self.bend = k, frames, old, new, (old, len(sec.loops.links), round(shift, 1)); self.wake.notify_all()
+                        while not self.stop and self.bending: self.wake.wait()
+
+    @torch.no_grad()
+    def _bend(self, stream, k, frames, old, new, shift):
+        """Move everything in section k with the keyframe it came from, then let the tracker switch over."""
+        sec = self.sections[k]; fix = new @ np.linalg.inv(old); at = lambda w: np.clip(np.searchsorted(frames, w, "right") - 1, 0, None); F_ = torch.tensor(fix, dtype=torch.float32, device="cuda"); g = sec.back.s.map
+        j = (torch.searchsorted(torch.tensor(frames, device="cuda"), g["born"], right=True) - 1).clamp(min=0); sec.back.s.map = g | dict(xyz=torch.einsum("nij,nj->ni", F_[j, :3, :3], g["xyz"]) + F_[j, :3, 3])
+        sec.back.s.keyframes = [(c, d, w @ torch.linalg.inv(F_[at(n)]), u, gain) for n, (c, d, w, u, gain) in zip(sec.frames, sec.back.s.keyframes)]
+        with sec.places.lock:
+            for n, w in enumerate(sec.places.when): X = fix[at(w)]; sec.places.points[n] = sec.places.points[n] @ X[:3, :3].T + X[:3, 3]; sec.places.poses[n] = X @ sec.places.poses[n]
+        stream.synchronize()
+        with self.wake:
+            self.swap = k, frames, new, sec.back.s.map, shift
+            while self.swap is not None and not self.stop: self.wake.wait()
 
     @torch.no_grad()
     def _join(self, a, b, X, colour):
         """Put section a into section b. Round Gaussians only need their centres moved."""
         old, new = self.sections[a], self.sections[b]; T = torch.tensor(X, dtype=torch.float32, device="cuda"); g, m = old.back.s.map, new.back.s.map
         g = g | dict(xyz=g["xyz"] @ T[:3, :3].T + T[:3, 3], rgb=g["rgb"] * colour); new.back.s.map = {k: torch.cat([m[k], g[k]]) for k in m}
-        new.back.s.keyframes += [(c, d, w @ torch.linalg.inv(T), u, gain / colour) for c, d, w, u, gain in old.back.s.keyframes]
-        for P, bits, when in zip(old.places.points, old.places.bits, old.places.when): new.places.put(P @ X[:3, :3].T + X[:3, 3], bits, when)
+        new.back.s.keyframes += [(c, d, w @ torch.linalg.inv(T), u, gain / colour) for c, d, w, u, gain in old.back.s.keyframes]; new.frames += old.frames; n = len(new.places.points)
+        for P, bits, when, pose in zip(old.places.points, old.places.bits, old.places.when, old.places.poses): new.places.put(P @ X[:3, :3].T + X[:3, 3], bits, when, X @ pose)
+        new.loops.absorb(old.loops, n)
+        with self.wake: self.unlinked.extend((new, w) for w in old.loops.nodes); self.wake.notify_all()
         new.snapshot = new.back.s.map
 
     def close(self):
