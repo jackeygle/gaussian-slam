@@ -6,6 +6,9 @@ constraint that spans the whole detour. All keyframe poses are then adjusted
 together; a robust loss lets the many consistent edges outvote bad ones.
 """
 import numpy as np
+from scipy.optimize import least_squares
+from scipy.sparse import coo_matrix, diags
+from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation as Rot
 
 from .fast_track import _Tracker
@@ -58,17 +61,34 @@ def _edge(args):
     return a, b, m, min(n)
 
 
-def between(K, Pa, uva, Pb, uvb, ia, ib, ja, jb, min_inliers=40):
+def between(K, Pa, uva, Pb, uvb, ia, ib, ja, jb, min_inliers=40, loose=1.):
     """4x4 taking points of camera a to camera b from matches ia-ib (solved with a's depth) and ja-jb (with b's).
 
-    P: points in their own camera; uv: their pixels. None unless both directions agree.
+    P: points in their own camera; uv: their pixels. None unless both directions agree (within 5 cm and 2 degrees, times loose).
     """
     t = _Tracker(K, min_inliers=min_inliers)
     if t.solve(Pa[ia], uvb[ib]) is None: return None
     T = t.w2c
     if t.solve(Pb[jb], uva[ja]) is None: return None
     gap = T @ t.w2c
-    return T if np.linalg.norm(gap[:3, 3]) < .05 and np.trace(gap[:3, :3]) > 1 + 2 * np.cos(np.radians(2)) else None
+    return T if np.linalg.norm(gap[:3, 3]) < .05 * loose and np.trace(gap[:3, :3]) > 1 + 2 * np.cos(np.radians(2 * loose)) else None
+
+
+def between_far(K, Pa, uva, Pb, uvb, ia, ib, ja, jb, min_inliers=25, loose=1.):
+    """Like between, for places seen from far away or from another side, where depth noise lets the two directions differ.
+
+    Solves once more with the points of both together. Returns (4x4, how far the two directions were apart in metres) or None.
+    """
+    t = _Tracker(K, min_inliers=min_inliers); x = t.solve(Pa[ia], uvb[ib]); T = t.w2c.copy()
+    if x is None: return None
+    y = t.solve(Pb[jb], uva[ja]); gap = T @ t.w2c; apart = float(np.linalg.norm(gap[:3, 3]))
+    if y is None or apart > min(.15 * loose, .6) or np.trace(gap[:3, :3]) < 1 + 2 * np.cos(np.radians(min(4 * loose, 12))): return None
+    f, c = K[[0, 1], [0, 1]], K[:2, 2]; A, a, B, b = Pa[ia][x], uvb[ib][x], Pb[jb][y], uva[ja][y]
+    def off(p):
+        R = Rot.from_rotvec(p[:3]).as_matrix(); u, v = A @ R.T + p[3:], (B - p[3:]) @ R
+        return np.r_[(u[:, :2] / np.maximum(u[:, 2:], .1) * f + c - a).ravel(), (v[:, :2] / np.maximum(v[:, 2:], .1) * f + c - b).ravel()]
+    p = least_squares(off, np.r_[Rot.from_matrix(T[:3, :3]).as_rotvec(), T[:3, 3]], loss="soft_l1", f_scale=1.5, max_nfev=30).x
+    T = np.eye(4); T[:3, :3], T[:3, 3] = Rot.from_rotvec(p[:3]).as_matrix(), p[3:]; return T, apart
 
 
 def tracking_edges(poses, edges, tight=.003, loose=.05):
@@ -87,11 +107,11 @@ def tracking_edges(poses, edges, tight=.003, loose=.05):
 def optimise(poses, edges, iters=60, rad_per_m=.5):
     """Gauss-Newton with Cauchy weights.
 
-    poses: Nx4x4 camera-to-world; edges: (i, j, T_ij, sigma), sigma being the
-    expected translation error in metres (rotation: rad_per_m times that).
+    poses: Nx4x4 camera-to-world; edges: (i, j, T_ij, sigma) or (i, j, T_ij, sigma, robust), sigma being the
+    expected translation error in metres (rotation: rad_per_m times that). robust=False: never treated as an outlier.
     """
     X = poses.copy(); I, J = (np.array([e[k] for e in edges]) for k in (0, 1))
-    Z = np.stack([e[2] for e in edges]); sig = np.array([e[3] for e in edges], float)[:, None]; w0 = np.ones(len(edges)); N = len(X)
+    Z = np.stack([e[2] for e in edges]); sig = np.array([e[3] for e in edges], float)[:, None]; w0 = np.ones(len(edges)); N = len(X); hard = np.array([len(e) > 4 and not e[4] for e in edges])
 
     def boxplus(X, d):
         Y = X.copy(); Y[:, :3, 3] += d[:, :3]; Y[:, :3, :3] = Rot.from_rotvec(d[:, 3:]).as_matrix() @ X[:, :3, :3]; return Y
@@ -101,24 +121,23 @@ def optimise(poses, edges, iters=60, rad_per_m=.5):
         return np.c_[D[:, :3, 3] / sig, Rot.from_matrix(D[:, :3, :3]).as_rotvec() / (sig * rad_per_m)]
 
     def cost(X):
-        return (w0 * np.log1p((residual(X[I], X[J]) ** 2).sum(1))).sum()
+        r2 = (residual(X[I], X[J]) ** 2).sum(1); return (w0 * np.where(hard, r2, np.log1p(r2))).sum()
 
-    lam, c = 1e-4, cost(X)
+    lam, c = 1e-4, cost(X); rows, cols = (np.broadcast_to(x, (len(I), 6, 6)) for x in (np.arange(6)[:, None], np.arange(6)[None]))
     for _ in range(iters):
-        A, B = X[I], X[J]; r = residual(A, B); w = w0 / (1 + (r ** 2).sum(1)); h = 1e-6
+        A, B = X[I], X[J]; r = residual(A, B); w = w0 / np.where(hard, 1, 1 + (r ** 2).sum(1)); h = 1e-6
         JA, JB = np.zeros((len(r), 6, 6)), np.zeros((len(r), 6, 6))
         for k in range(6):
             d = np.zeros((len(r), 6)); d[:, k] = h
             JA[:, :, k] = (residual(boxplus(A, d), B) - r) / h; JB[:, :, k] = (residual(A, boxplus(B, d)) - r) / h
-        H, g = np.zeros((N, N, 6, 6)), np.zeros((N, 6))
+        g, parts = np.zeros((N, 6)), []                   # sparse: a keyframe is tied to few others
         for P, p in ((JA, I), (JB, J)):
             np.add.at(g, p, np.einsum("e,eki,ek->ei", w, P, r))
             for Q, q in ((JA, I), (JB, J)):
-                np.add.at(H, (p, q), np.einsum("e,eki,ekj->eij", w, P, Q))
-        H = H.transpose(0, 2, 1, 3).reshape(6 * N, 6 * N); g = g.reshape(-1)
-        H, g = H[6:, 6:], g[6:]                           # the first pose stays fixed
+                parts.append((np.einsum("e,eki,ekj->eij", w, P, Q).ravel(), (6 * p[:, None, None] + rows).ravel(), (6 * q[:, None, None] + cols).ravel()))
+        v, a, b = (np.concatenate(x) for x in zip(*parts)); H = coo_matrix((v, (a, b)), (6 * N, 6 * N)).tocsc()[6:, 6:]; g = g.reshape(-1)[6:]      # the first pose stays fixed
         while True:
-            d = -np.linalg.solve(H + lam * np.diag(np.diag(H) + 1e-9), g)
+            d = -spsolve(H + lam * diags(H.diagonal() + 1e-9, format="csc"), g)
             Y = boxplus(X, np.r_[np.zeros(6), d].reshape(N, 6)); cy = cost(Y)
             if cy < c or lam > 1e8:
                 break

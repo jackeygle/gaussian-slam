@@ -11,7 +11,8 @@ def align(est, gt):
 
 
 def ate_rmse(est_c2w, gt_c2w):
-    e, g = est_c2w[:, :3, 3], gt_c2w[:, :3, 3]
+    """Images without a measured pose (NaN) are left out."""
+    e, g = est_c2w[:, :3, 3], gt_c2w[:, :3, 3]; known = np.isfinite(g).all(1); e, g = e[known], g[known]
     R, t = align(e, g)
     err = np.linalg.norm(e @ R.T + t - g, axis=1)
     return float(np.sqrt((err ** 2).mean())), err

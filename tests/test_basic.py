@@ -164,7 +164,7 @@ def test_closed_loop_corrects_path_and_map():
     s = LiveSLAM(d.K, d.valid, close_loops=True); sec = s.here
     for k, f in enumerate(F): s._extend(sec, when[k], *d[f], None, P[k])
     sec.snapshot = sec.back.s.map; s.poses = [P[min(i // 10, len(P) - 1)] for i in range(when[-1] + 1)]; s.sec_of = [0] * len(s.poses)
-    sec.loops.chain = [(i, j, T, .012) for i, j, T, _ in sec.loops.chain]            # this path is far worse than tracking normally is
+    sec.loops.chain = [(i, j, T, .012, True) for i, j, T, *_ in sec.loops.chain]            # this path is far worse than tracking normally is
     found = [sec.loops.link(sec.places, w) for w in when]; frames, new = sec.loops.solve(sec.places); err = lambda X: np.linalg.norm(np.array(X)[:, :3, 3] - G[F][:, :3, 3], axis=1)
     assert sum(found) and err(new)[-1] < .05 < .08 < err(P)[-1]
     x0, born = sec.snapshot["xyz"].clone(), sec.snapshot["born"]; t = threading.Thread(target=s._bend, args=(torch.cuda.current_stream(), 0, frames, np.stack(P), new, (np.stack(P), 1, 0.)), daemon=True); t.start()
@@ -172,3 +172,26 @@ def test_closed_loop_corrects_path_and_map():
     s._follow_bend(); t.join(5); assert not t.is_alive() and np.allclose(s.poses[-1], new[-1]) and np.allclose(sec.places.poses[-1], new[-1])
     m = born == when[-1]; X = torch.tensor(new[-1] @ np.linalg.inv(P[-1]), dtype=torch.float32, device="cuda"); assert m.any() and torch.allclose(s.snapshot["xyz"][m], x0[m] @ X[:3, :3].T + X[:3, 3], atol=1e-4)
     assert np.allclose(np.linalg.inv(sec.back.s.keyframes[-1][2].cpu().numpy()), new[-1], atol=1e-4)
+
+
+def test_far_sightings_must_agree():
+    from scipy.spatial.transform import Rotation as Rot
+    from gslam.loops import agreeing
+    rng = np.random.default_rng(0); I = np.linalg.inv
+    def pose(x, turn): T = np.eye(4); T[:3, :3] = Rot.from_rotvec([0, turn, 0]).as_matrix(); T[:3, 3] = x; return T
+    drift = pose([2., .1, -1.], .1); seen = []
+    for k in range(4):                                     # the camera is back at old places, but believes to be 2 m away
+        old, now = pose(rng.normal(size=3), .2 * k), pose(rng.normal(size=3), .2 * k); seen.append((100 + k, k, I(old) @ now, drift @ now, old))
+    assert agreeing(seen) == [0, 1, 2, 3] and agreeing(seen[:2]) == []
+    wrong = (104, 9, pose([3., 0, 0], 1.), np.eye(4), np.eye(4))
+    assert agreeing(seen + [wrong]) == [] and agreeing([wrong] + seen) == [1, 2, 3, 4]
+
+
+def test_shapes_expose_a_wrong_place():
+    import torch
+    from gslam.loops import shapes_agree
+    K = np.array([[500., 0, 320], [0, 500, 240], [0, 0, 1]]); v, u = np.mgrid[0:480, 0:640]
+    def view(x):                                           # a camera at x looks at a wall 3 m away with a box in front of it
+        z = np.full((480, 640), 3., np.float32); X = (u - 320) / 500 * 2 + x; z[(abs(X) < .4) & (abs((v - 240) / 500 * 2) < .4)] = 2; return torch.tensor(z)
+    T = np.eye(4); T[0, 3] = -.3; W = T.copy(); W[2, 3] = 1.
+    assert shapes_agree(view(0.), view(0.), np.eye(4), K) > .95 and shapes_agree(view(0.), view(.3), T, K) > .8 and shapes_agree(view(0.), view(.3), W, K) < .2

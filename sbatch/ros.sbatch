@@ -10,5 +10,5 @@
 source ./env.sh; cd $GS_ROOT; export ROS_DOMAIN_ID=$((SLURM_JOB_ID % 100)) ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 for s in ${@:-fr3_walking_rpy}; do
   p=false; [[ $s == *walking* ]] && p=true
-  timeout 400 bash ros_env.sh bash -c "source ros2_ws/install/setup.bash; ros2 launch gaussian_slam_ros tum.launch.py recording:=$GS_ROOT/data/tum/$s remove_people:=$p frames:=${FRAMES:-0} out:=results/ros/$s"
+  timeout 800 bash ros_env.sh bash -c "source ros2_ws/install/setup.bash; ros2 launch gaussian_slam_ros tum.launch.py recording:=$GS_ROOT/data/tum/$s remove_people:=$p frames:=${FRAMES:-0} out:=results/ros/$s"
 done

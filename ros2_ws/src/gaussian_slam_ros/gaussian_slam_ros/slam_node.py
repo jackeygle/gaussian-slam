@@ -37,11 +37,11 @@ class Slam(Node):
         self.iters, self.max_points, self.seed = get("map_iterations", 15), get("max_points", 60000), get("seed", 0)
         self.slam, self.K, self.lens, self.valid, self.shown, self.got, self.used, self.delay, self.lost, self.spent = None, None, None, None, 0, 0, 0, [], 0, []
         self.load_map, self.save_map, self.away, self.apart = get("load_map", ""), get("save_map", ""), False, False
-        self.find, self.quick, self.path_ids, self.corrected = None, None, [], 0
+        self.find, self.quick, self.seen_at, self.corrected = None, None, [], 0
         if self.people:
             from gslam.people import PeopleDetector, QuickPeople
             self.find, self.quick = PeopleDetector(), QuickPeople()
-        self.loops = get("close_loops", False)
+        self.loops = get("close_loops", True)
         self.warm_up()                                     # before listening, so the first images are not lost
         keep = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.odom, self.path_pub = self.create_publisher(Odometry, "odom", 10), self.create_publisher(Path, "path", keep)
@@ -90,6 +90,7 @@ class Slam(Node):
                 else: r = self.slam.track(rgb, z, taken)
                 t2 = time.perf_counter(); self.away != r.lost and self.get_logger().warning("camera lost" if r.lost else "camera found again"); self.away = r.lost
                 self.apart = r.section > 0
+                if not r.lost and self.used % 5 == 0: self.seen_at.append((color.header.stamp, len(self.slam.poses) - 1))
                 if not (r.lost or self.apart): self.publish(color.header, r)
                 self.spent.append(1000 * np.diff([came, t0, t1, t2, time.perf_counter()])); self.used += 1; self.delay.append(1000 * (time.perf_counter() - came)); self.lost += not r.aligned
         except Exception as e:
@@ -101,9 +102,9 @@ class Slam(Node):
         t.transform.translation.x, t.transform.translation.y, t.transform.translation.z, t.transform.rotation = p.position.x, p.position.y, p.position.z, p.orientation
         self.tf.sendTransform(t); self.path.header = h
         if self.used % 5 == 0:
-            self.path.poses.append(PoseStamped(header=h, pose=p)); s = self.slam; self.path_ids.append(len(s.poses) - 1 if s else 0); n = len(s.bends) + len(s.joins) if s else 0
-            if n != self.corrected:                        # the past was corrected as well
-                for x, k in zip(self.path.poses, self.path_ids): x.pose = to_pose(s.poses[k])
+            self.path.poses.append(PoseStamped(header=h, pose=p)); s = self.slam; n = len(s.bends) + len(s.joins) if s else 0
+            if n != self.corrected:                        # the past was corrected as well, or a separate map joined: its part of the path becomes known
+                self.path.poses = [PoseStamped(header=Header(stamp=t, frame_id=self.map_frame), pose=to_pose(s.poses[k])) for t, k in self.seen_at if s.sec_of[k] == 0]
                 self.corrected = n; self.path_pub.publish(self.path)
             elif self.used % 30 == 0: self.path_pub.publish(self.path)
 

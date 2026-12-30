@@ -12,7 +12,7 @@ It runs in real time as a ROS 2 node. Nothing is trained on the scenes; the only
 
 There are two versions that share the same map:
 
-- **Real time** (`gslam/live.py`, `ros2_ws/`): about 25 ms per image on a V100, finds itself again after getting lost, saves and loads maps.
+- **Real time** (`gslam/live.py`, `ros2_ws/`): about 25 ms per image on a V100, finds itself again after getting lost, corrects its path when it comes back to a known place, saves and loads maps.
 - **Accurate** (`gslam/slam.py`): about 2 s per image, with loop closure after the run and search by words.
 
 This is a research prototype, tested on recordings played at their true speed. It has not been on a real robot.
@@ -35,33 +35,53 @@ The alternation of tracking, adding Gaussians and refining the map follows [Spla
 
 *RViz while the recording plays: map, camera path and camera image, all over ROS 2 topics.*
 
-Tracking never waits for the slower work; four things run side by side:
+Tracking never waits for the slower work; these run side by side:
 
 | Part | What it does | When |
 |---|---|---|
 | Tracking | Optical flow gives a first pose. The map is drawn once and the image aligned with it (Gauss-Newton in C++/CUDA). | every image |
 | Map | Adds Gaussians and refines the map | about every 10 images |
 | People | A small network (LR-ASPP, 11 ms) gives the tracker a mask of the same image, computed while the optical flow runs. Mask R-CNN gives the map a more accurate one. | every image / map images |
-| Places | ORB features of earlier views, to recognise where the camera is | when lost |
+| Places | ORB features of earlier views, to recognise where the camera is; corrects path and map | when lost / every map image |
 
 **When it gets lost** the map is left alone and every image is looked up among the earlier views. A match only counts if the map confirms it.
-If nothing is recognised for about a second, it starts a separate map with its own origin and joins the two once a known place is seen twice with the same answer.
+If nothing is recognised for about a second, it starts a separate map with its own origin and joins the two when it is sure how they fit.
 
-Position error in cm at true recording speed, without fitting the scale. Mean of 6 seeds [min, max]. Different from the tables below, images that arrive too fast are dropped, as with a real camera.
+**When it comes back to a known place** the drift collected on the way is removed from the whole path and map while tracking goes on.
+Every new map image is compared with all earlier ones, however far away they are believed to be. Places that look alike are a real danger, so a match counts only if
 
-| Sequence | Error | Images dropped | Time per image, mean (95th percentile) |
-|---|---|---|---|
-| fr1_desk * | 1.84 [1.82, 1.86] | 0.0% | 23 ms (36) |
-| fr1_desk2 | 4.18 [4.01, 4.30] | 0.6% | 26 ms (41) |
-| fr1_room | 6.54 [6.29, 6.75] | 2.4% | 26 ms (44) |
-| walking_static | 0.77 [0.76, 0.79] | 0.0% | 17 ms (26) |
-| walking_xyz * | 2.95 [2.69, 3.13] | 0.0% | 19 ms (28) |
-| walking_halfsphere | 5.47 [5.30, 5.67] | 0.0% | 22 ms (31) |
-| walking_rpy * | 5.52 [4.97, 6.06] | 0.5% | 24 ms (39) |
+1. the image points fit in both directions,
+2. the two depth images fit when laid over each other,
+3. three such matches ask for the same correction.
 
-\* Used while tuning. How to mask people was chosen on the four walking sequences.
+Position error in cm at true recording speed, without fitting the scale. *At once*: the pose given for each image when it arrived. *Corrected*: the same path as known at the end of the run. While a separate map is not joined yet, its poses have another origin, which makes *at once* large for robots 1 and 2. Mean over the seeds [min, max]. Different from the tables further down, images that arrive too fast are dropped, as with a real camera.
 
-**Masks must be on time.** Mask R-CNN alone is accurate, but its masks reach the tracker about 7 images late, even when moved along with the camera. Whoever walks past close to the camera then drags it along:
+| Rooms (3 seeds) | At once | Corrected | Images dropped | Time per image |
+|---|---|---|---|---|
+| fr1_desk * | 1.8 | 1.8 [1.8, 1.8] | 0.3% | 26 ms |
+| fr1_desk2 | 4.3 | 4.3 [4.2, 4.4] | 1.7% | 29 ms |
+| fr1_room * | 7.3 | 6.7 [6.6, 6.9] | 2.5% | 28 ms |
+| fr3_long_office | 2.6 | 2.1 [1.8, 2.3] | 0.0% | 22 ms |
+| walking_static | 0.7 | 0.7 [0.7, 0.7] | 0.0% | 20 ms |
+| walking_xyz * | 2.6 | 2.2 [2.1, 2.3] | 0.1% | 24 ms |
+| walking_halfsphere * | 3.6 | 2.8 [2.8, 2.9] | 0.1% | 27 ms |
+| walking_rpy * | 6.1 | 5.7 [4.8, 6.8] | 2.6% | 30 ms |
+
+| Large scenes | Path | Seeds | At once | Corrected | Path connected | Time per image |
+|---|---|---|---|---|---|---|
+| Flat 1 (BundleFusion apt0) † | 82 m | 3 | 8.4 | 7.9 [6.9, 9.4] | 100% | 28 ms |
+| Flat 2 (BundleFusion apt1) † | 85 m | 3 | 5.8 | 5.7 [5.6, 5.9] | 100% | 27 ms |
+| Hall, round trip (fr2_large_with_loop) * | 50 m | 3 | 158 | 20.5 [17.4, 22.9] | 98% | 21 ms |
+| Hall, one way (fr2_large_no_loop) * ‡ | 33 m | 6 | 27 | 25.7 [10.1, 36.7] | 97% or more | 21 ms |
+| Robot 1 (fr2_pioneer_slam) * | 40 m | 6 | 40 | 18.7 [12.9, 29.3] | 93% or more | 20 ms |
+| Robot 2 (fr2_pioneer_slam2) * | 22 m | 6 | 164 | 9.6 [7.6, 11.4] | 94% or more | 18 ms |
+| Robot 3 (fr2_pioneer_slam3) * | 19 m | 6 | 13 | 11.4 [6.4, 25.3] | 97% or more | 19 ms |
+
+\* Looked at while tuning: how to mask people was chosen on the four walking sequences, the rules for large scenes on the hall and robot recordings. Those numbers are optimistic. The other recordings were run alongside to check that nothing got worse, so none is completely unseen.\
+† The reference path comes from another reconstruction (BundleFusion), not from a measuring system. 2 to 3% of the images were dropped.\
+‡ The true position is only known at the very start and end. In between the path is off by 30 to 150 cm, so this small number is partly luck.
+
+**Masks must be on time.** (Measured before loop closure was added, 6 seeds.) Mask R-CNN alone is accurate, but its masks reach the tracker about 7 images late, even when moved along with the camera. Whoever walks past close to the camera then drags it along:
 
 | Error in cm | Late, accurate masks | Rough masks in time |
 |---|---|---|
@@ -70,9 +90,9 @@ Position error in cm at true recording speed, without fitting the scale. Mean of
 | walking_halfsphere | 7.52 | **5.47** |
 | walking_rpy | 11.62 | **5.52** |
 
-- **30% of the images lost at random:** walking_rpy goes from 5.5 to 6.9 cm; on the other six the mean error rises by about 10% at most.
-- **Camera covered for 0.5, 1 and 2 s:** on fr1_desk the error afterwards is 1.3 cm, against 85 cm without place recognition. In fr1_room the camera comes back somewhere new, so a separate map is started; it was joined in 6 of 6 runs, with 9 to 11 cm error over the whole path. On walking_halfsphere and walking_rpy the error afterwards is 9 to 11 cm.
-- **Over ROS 2** at true speed, one run each: walking_xyz 2.42 cm, walking_halfsphere 5.40 cm, walking_rpy 6.23 cm, fr1_room 6.21 cm, with 36 to 50 ms from camera image to published pose. Up to 10% of the poses are missing there.
+- **30% of the images lost at random** (before loop closure)**:** walking_rpy goes from 5.5 to 6.9 cm; on the other six the mean error rises by about 10% at most.
+- **Camera covered for 0.5, 1 and 2 s** (before loop closure)**:** on fr1_desk the error afterwards is 1.3 cm, against 85 cm without place recognition. In fr1_room the camera comes back somewhere new, so a separate map is started; it was joined in 6 of 6 runs, with 9 to 11 cm error over the whole path. On walking_halfsphere and walking_rpy the error afterwards is 9 to 11 cm.
+- **Over ROS 2** at true speed, one run each, at once / corrected: walking_xyz 2.3 / 2.2 cm, walking_rpy 5.4 / 5.2, fr1_room 6.0 / 5.1, flat 2 5.9 / 5.9, hall round trip 72 / 20, robot 1 36 / 17. Robot 2 gives 13 cm for the corrected path; its second half is only connected near the end, so half of its poses are not published at once. It takes 30 to 53 ms from camera image to published pose, and 2 to 13% of the images get no pose in the other recordings.
 - **Continuing in a saved map:** fr1_desk2 in the map of fr1_desk gives 2.75 cm.
 
 ## Results of the accurate version
@@ -118,7 +138,9 @@ Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) 
 ## What does not work yet
 
 - **Real time costs accuracy.** With people walking, the error of the real-time version is about 1.5 to 3 times that of the slow one.
-- **Loop closure in real time is off by default** (`--loops`, ROS parameter `close_loops`). It corrects path and map while running without slowing the tracker, but in these single rooms the matches are hardly better than the tracking: after the covered camera it improves fr1_room from 10.2 to 9.6 cm and makes the walking sequences up to 0.7 cm worse. Large scenes have not been tried yet.
+- **Drift until a place is seen again.** On the hall round trip the pose is off by more than a metre before the loop closes. Only afterwards is the path corrected.
+- **Large halls against the light.** The depth camera measures only a fifth of the image there. This is where the one-way hall recording goes wrong, and nothing tried so far fixed it.
+- **Results in large scenes vary** from run to run, because which images are dropped depends on timing.
 - **Search by words** only works with maps of the accurate version.
 - **Loop closure does not always help.** It makes walking_xyz and walking_static worse, because the matches themselves are off by 1–3 cm. Choosing per run by which corrected map looks more like the camera images picked the more accurate path in only 6 of 21 runs, so that idea was dropped.
 - **fr1_room varies a lot between seeds.** One run stays above 10 cm even after loop closure.
@@ -129,7 +151,7 @@ Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) 
 ## Run it
 
 Needs an NVIDIA GPU, PyTorch, `gsplat` 1.5.3, OpenCV, SciPy, `transformers` and `ffmpeg`. `env.sh` and `sbatch/` hold the setup for our Slurm cluster; submit those jobs from the repository root (`mkdir -p logs` first). Elsewhere, put the repository on `PYTHONPATH`.
-Put [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset) sequences in `data/tum/`, named as in the tables (`fr3_walking_xyz`).
+Put [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset) sequences in `data/tum/`, named as in the tables (`fr3_walking_xyz`). For the two flats, unpack [BundleFusion](https://graphics.stanford.edu/projects/bundlefusion/) `apt0` and `apt1` and run `scripts/index_bundlefusion.py`.
 
 ```bash
 python scripts/segment_people.py data/tum/fr3_walking_xyz
