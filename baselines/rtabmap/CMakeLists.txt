@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.14)
+project(rtabmap_live C CXX)
+find_package(RTABMap REQUIRED COMPONENTS core)
+add_executable(rtabmap_live rtabmap_live.cc)
+target_link_libraries(rtabmap_live rtabmap::core)

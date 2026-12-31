@@ -81,6 +81,40 @@ Position error in cm at true recording speed, without fitting the scale. *At onc
 † The reference path comes from another reconstruction (BundleFusion), not from a measuring system. 2 to 3% of the images were dropped.\
 ‡ The true position is only known at the very start and end. In between the path is off by 30 to 150 cm, so this small number is partly luck.
 
+### Compared with ORB-SLAM3 and RTAB-Map
+
+Both are widely used, take depth cameras and run in real time on the CPU alone; ours needs a GPU (V100). Every system gets the same images at true recording speed and is scored with the same code, 3 runs each (ours 6 on the one-way hall and the robots).
+Error in cm of the *corrected* path, mean [min, max]. The percentage is the share of the images whose pose is connected to the largest map: **an error over 60% of the path is not comparable with one over 95%.**
+
+| | ORB-SLAM3 | RTAB-Map | Ours |
+|---|---|---|---|
+| **Still rooms** | | | |
+| fr1_desk * | 2.0 [1.7, 2.5], 95% | 4.2 [2.0, 6.4], 96% | 1.8 [1.8, 1.8], 100% |
+| fr1_desk2 | 2.9 [2.7, 3.1], 88% | 4.0 [3.6, 4.6], 94% | 4.3 [4.2, 4.4], 98% |
+| fr1_room * | 6.8 [6.1, 7.2], 100% | 5.3 [5.0, 5.7], 91% | 6.7 [6.6, 6.9], 98% |
+| fr3_long_office | 1.6 [1.0, 2.5], 100% | 2.0 [1.9, 2.1], 98% | 2.1 [1.8, 2.3], 100% |
+| **People walking** | | | |
+| walking_static | 40.6 [36.5, 43.8], 100% | 38.7 [33.7, 48.4], 82% | 0.7 [0.7, 0.7], 100% |
+| walking_xyz * | 61.1 [56.0, 66.3], 89% | 56.5 [45.9, 62.0], 85% | 2.2 [2.1, 2.3], 100% |
+| walking_halfsphere * | 40.7 [36.4, 46.4], 99% | 46.6 [41.7, 52.5], 92% | 2.8 [2.8, 2.9], 100% |
+| walking_rpy * | 56.2 [55.6, 57.0], 95% | 94.0 [83.4, 104.7], 85% | 5.7 [4.8, 6.8], 97% |
+| **Large scenes** | | | |
+| Flat 1 † | 9.6 [9.4, 9.7], 100% | 20.7 [13.8, 25.7], 94% | 7.9 [6.9, 9.4], 97% |
+| Flat 2 † | 8.6 [8.4, 8.7], 99% | 10.2 [8.9, 11.3], 98% | 5.7 [5.6, 5.9], 98% |
+| Hall, round trip * | 11.6 [7.4, 15.5], 88% | 49.2 [44.5, 55.3], 94% | 20.5 [17.4, 22.9], 99% |
+| Hall, one way * ‡ | 55.7 [46.5, 61.1], 100% | 329 [301, 348], 98% | 25.7 [10.1, 36.7], 99% |
+| Robot 1 * | 10.7 [7.5, 14.5], 67% | 45.2 [28.2, 61.1], 97% | 18.7 [12.9, 29.3], 94% |
+| Robot 2 * | 4.6 [1.5, 10.6], 58% | 59.5 [36.8, 87.7], 97% | 9.6 [7.6, 11.4], 96% |
+| Robot 3 * | 22.0 [10.3, 44.5], 90% | 10.3 [9.5, 11.6], 91% | 11.4 [6.4, 25.3], 98% |
+
+- **Still rooms:** no advantage for ours. On fr1_desk2 and fr3_long_office ORB-SLAM3 is more accurate.
+- **People walking:** the large gap is expected and not a contest of equals, since ours masks people and the other two have no such step.
+- **Large scenes:** ours keeps more of the path in one map than ORB-SLAM3 on the robot recordings. Scored only on images where both have a pose, robot 1 is 10.4 (ORB-SLAM3) against 12.9 cm and robot 2 is 4.6 against 4.7. ORB-SLAM3 is better on the hall round trip, also *at once*: 32 and 40 cm in the two runs that stayed in one map, against 87 to 222 cm for ours.
+- **Tuning favours us:** recordings marked * were looked at while tuning ours. ORB-SLAM3 runs with its authors' TUM settings (those of fr3 with the right camera values for the flats), RTAB-Map with the options its authors give for TUM plus restarting after getting lost. Neither was tuned further.
+- **Speed:** ORB-SLAM3 16 to 26 ms per image, RTAB-Map 30 to 41 ms (it drops up to 18% of the images), ours 18 to 30 ms. Theirs were measured on 8 CPU cores of the same cluster, not on the same machines as ours.
+- **Check of the RTAB-Map player:** the authors' own tool, with every image and no clock, gives similar errors: 345 cm on the one-way hall, 42 on the round trip, 62 on robot 2 and 3.6 on fr1_desk2.
+- † and ‡ as above. The code is in `baselines/`, the jobs are `sbatch/orb.sbatch`, `rtabmap.sbatch` and `rtab_check.sbatch`.
+
 **Masks must be on time.** (Measured before loop closure was added, 6 seeds.) Mask R-CNN alone is accurate, but its masks reach the tracker about 7 images late, even when moved along with the camera. Whoever walks past close to the camera then drags it along:
 
 | Error in cm | Late, accurate masks | Rough masks in time |
@@ -138,6 +172,7 @@ Without fitting the scale, ours is 1.21 (xyz), 0.43 (static), 1.77 (halfsphere) 
 ## What does not work yet
 
 - **Real time costs accuracy.** With people walking, the error of the real-time version is about 1.5 to 3 times that of the slow one.
+- **No better than ORB-SLAM3 in still rooms,** and worse on the hall round trip, although it needs a GPU.
 - **Drift until a place is seen again.** On the hall round trip the pose is off by more than a metre before the loop closes. Only afterwards is the path corrected.
 - **Large halls against the light.** The depth camera measures only a fifth of the image there. This is where the one-way hall recording goes wrong, and nothing tried so far fixed it.
 - **Results in large scenes vary** from run to run, because which images are dropped depends on timing.
